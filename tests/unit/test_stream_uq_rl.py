@@ -8,6 +8,7 @@ import pytest
 from radical.asyncflow import WorkflowEngine
 
 from rose import Stream
+from rose.learner import Learner
 from rose.reinforcement_learning.reinforcement_learner import (
     ParallelExperience,
     ParallelReinforcementLearner,
@@ -461,3 +462,29 @@ async def test_parallel_all_children_criterion_met(monkeypatch):
     await collect(learner.start(parallel_learners=2))
 
     assert tracker.on_stop.call_args.args[1] == "criterion_met"
+
+
+@pytest.mark.asyncio
+async def test_user_stop_during_failed_run_is_kept(monkeypatch):
+    learner, _, _ = _parallel_rl(monkeypatch)
+    reg, _ = recorder()
+
+    def failing(self, task_obj, deps=None):
+        if task_obj["name"] == "env":
+            raise RuntimeError("env failed")
+        return reg(task_obj, deps)
+
+    monkeypatch.setattr(SequentialReinforcementLearner, "_register_task", failing)
+
+    # the user stops right after the failing learner halted the run
+    def halt_then_user_stop():
+        Learner._halt(learner)
+        learner.stop()
+
+    monkeypatch.setattr(learner, "_halt", halt_then_user_stop)
+    stream = Stream(batch_size=1)
+    await stream.feed(0)
+    with pytest.raises(RuntimeError, match="env failed"):
+        await collect(learner.start(parallel_learners=2, stream=stream))
+
+    assert learner.is_stopped

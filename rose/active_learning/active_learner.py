@@ -8,7 +8,7 @@ from typing import Any
 from radical.asyncflow import WorkflowEngine
 
 from ..learner import IterationState, Learner, LearnerConfig
-from ..stream import Stream
+from ..stream import Stream, _Subscription
 
 
 class SequentialActiveLearner(Learner):
@@ -64,7 +64,7 @@ class SequentialActiveLearner(Learner):
         skip_pre_loop: bool = False,
         skip_simulation_step: bool = False,
         initial_config: LearnerConfig | None = None,
-        stream: Stream | None = None,
+        stream: Stream | _Subscription | None = None,
     ) -> AsyncIterator[IterationState]:
         """Start the learner and yield state at each iteration.
 
@@ -528,8 +528,8 @@ class ParallelActiveLearner(Learner):
                 step and the learner will consider a simulation pool already exist.
             stream: Optional Stream; every learner receives every streamed item
                 (see SequentialActiveLearner.start). on_model_ready callbacks
-                registered on this learner fire with ``learner_id`` set. A
-                failing learner stops all others.
+                registered on this learner fire with ``learner_id`` set. In
+                stream mode a failing learner stops all others.
 
         Yields:
             IterationState for each iteration of each learner, in arrival order.

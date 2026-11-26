@@ -571,8 +571,8 @@ class ParallelUQLearner(SeqUQLearner):
                 of elements in learner_names.
             stream: Optional Stream; every learner receives every streamed item
                 (see SeqUQLearner.start). on_model_ready callbacks registered on
-                this learner fire with ``learner_id`` set. A failing learner
-                stops all others.
+                this learner fire with ``learner_id`` set. In stream mode a
+                failing learner stops all others.
 
         Yields:
             IterationState for each iteration of each learner, in arrival order.

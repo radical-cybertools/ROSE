@@ -349,6 +349,7 @@ class Learner:
         self._state_callbacks: list[Callable[[str, Any], None]] = []
 
         self._stop_event = asyncio.Event()
+        self._stop_requested = False  # stop() was called, not only an internal halt
 
         self._trackers: list[TrackerBase] = []
         self._iteration_state: IterationState | None = None
@@ -363,6 +364,11 @@ class Learner:
 
     def stop(self) -> None:
         """Signal the learner to stop execution as soon as possible."""
+        self._stop_requested = True
+        self._halt()
+
+    def _halt(self) -> None:
+        """Stop the current run; unlike stop(), a parallel parent undoes it when the run ends."""
         self._stop_event.set()
         for sub in self._subscriptions:
             sub.wake()
@@ -423,8 +429,6 @@ class Learner:
         subs: dict[Any, _Subscription | None] = {}
         children: list[Learner] = []
 
-        halted_on_error = False  # this run set the stop event itself, not the user
-
         # Factory required: plain closure in a loop would capture the same variable reference.
         def make_run_fn(learner_id: Any):
             async def run_learner(queue: asyncio.Queue) -> None:
@@ -446,10 +450,8 @@ class Learner:
                 except Exception as e:
                     print(f"[{name}-{learner_id}] failed with error: {e}")
                     await queue.put(("error", e))
-                    if stream is not None and not self.is_stopped:
-                        nonlocal halted_on_error
-                        halted_on_error = True
-                        self.stop()  # others would wait for windows forever
+                    if stream is not None:
+                        self._halt()  # others would wait for windows forever
                 finally:
                     await queue.put(("done", None))
 
@@ -484,7 +486,7 @@ class Learner:
         finally:
             for sub in subs.values():
                 self._release_stream(sub)
-            if halted_on_error:
+            if self.is_stopped and not self._stop_requested:
                 self._stop_event.clear()  # a failed run must not stop the next one
             self._notify_trackers_stop(self._iteration_state, _stop_reason)
 

@@ -1018,7 +1018,7 @@ class ParallelReinforcementLearner(ReinforcementLearner):
             stream: Optional Stream; every learner receives every streamed item
                 (see SequentialReinforcementLearner.start). on_model_ready
                 callbacks registered on this learner fire with ``learner_id``
-                set. A failing learner stops all others.
+                set. In stream mode a failing learner stops all others.
 
         Yields:
             IterationState for each iteration of each learner, in arrival order.
