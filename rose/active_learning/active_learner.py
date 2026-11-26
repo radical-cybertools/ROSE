@@ -127,7 +127,9 @@ class SequentialActiveLearner(Learner):
         if not self.training_function or not self.active_learn_function:
             raise ValueError("Training and Active Learning functions must be set!")
         if max_iter == 0 and not self.criterion_function and stream is None:
-            raise ValueError("Either max_iter > 0 or criterion_function must be provided.")
+            raise ValueError(
+                "Either max_iter > 0 or criterion_function must be provided (or a stream)."
+            )
         if stream is not None and skip_pre_loop:
             raise ValueError("stream cannot be combined with skip_pre_loop")
 

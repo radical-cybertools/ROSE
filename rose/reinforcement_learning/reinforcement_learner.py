@@ -175,7 +175,9 @@ class SequentialReinforcementLearner(ReinforcementLearner):
         if not self.update_function:
             raise ValueError("Update function must be set!")
         if not max_iter and not self.criterion_function and stream is None:
-            raise ValueError("Either max_iter > 0 or criterion_function must be provided.")
+            raise ValueError(
+                "Either max_iter > 0 or criterion_function must be provided (or a stream)."
+            )
         if stream is not None and skip_pre_loop:
             raise ValueError("stream cannot be combined with skip_pre_loop")
 
@@ -641,7 +643,9 @@ class ParallelExperience(ReinforcementLearner):
             raise ValueError("Environment and Update functions must be set!")
 
         if not max_iter and not self.criterion_function and stream is None:
-            raise ValueError("Either max_iter > 0 or criterion_function must be provided.")
+            raise ValueError(
+                "Either max_iter > 0 or criterion_function must be provided (or a stream)."
+            )
         if stream is not None and skip_pre_loop:
             raise ValueError("stream cannot be combined with skip_pre_loop")
 
@@ -1046,7 +1050,9 @@ class ParallelReinforcementLearner(ReinforcementLearner):
             raise ValueError("Environment and Update functions must be set!")
 
         if not max_iter and not self.criterion_function and stream is None:
-            raise ValueError("Either max_iter > 0 or criterion_function must be provided.")
+            raise ValueError(
+                "Either max_iter > 0 or criterion_function must be provided (or a stream)."
+            )
 
         # Prepare learner configurations
         learner_configs = learner_configs or [None] * parallel_learners

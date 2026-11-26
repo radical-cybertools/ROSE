@@ -100,7 +100,9 @@ class SeqUQLearner(UQLearner):
             )
         # Validate exit criteria
         if not max_iter and not self.criterion_function and stream is None:
-            raise ValueError("Either max_iter or stop_criterion_function must be provided.")
+            raise ValueError(
+                "Either max_iter or stop_criterion_function must be provided (or a stream)."
+            )
         if stream is not None and skip_pre_loop:
             raise ValueError("stream cannot be combined with skip_pre_loop")
 
@@ -598,7 +600,9 @@ class ParallelUQLearner(SeqUQLearner):
             raise ValueError("Simulation, Training, and Active Learning functions must be set!")
 
         if not max_iter and not self.criterion_function and stream is None:
-            raise ValueError("Either max_iter or stop_criterion_function must be provided.")
+            raise ValueError(
+                "Either max_iter or stop_criterion_function must be provided (or a stream)."
+            )
 
         # Prepare learner configurations
         if len(set(learner_names)) != len(learner_names):
