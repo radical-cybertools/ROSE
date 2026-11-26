@@ -160,6 +160,9 @@ class SequentialActiveLearner(Learner):
                 if window == []:
                     _stop_reason = self._window_end_reason()
                     return
+                if sub is not None and self._pending_config is not None:
+                    # set while waiting for the first window: applies to iteration 0
+                    learner_config, self._pending_config = self._pending_config, None
 
                 train_config = self._get_iteration_task_config(
                     self.training_function, learner_config, "training", 0

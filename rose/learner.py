@@ -420,17 +420,15 @@ class Learner:
         subscription, shares the parent's stop event, and a failing child stops
         all others. Trackers and ``on_model_ready`` callbacks of the parent fire.
         """
-        # subscribe all children before any pulls a window, so all see the backlog
-        subs = {
-            lid: None if stream is None else self._subscribe_stream(stream._subscribe())
-            for lid in learner_ids
-        }
+        subs: dict[Any, _Subscription | None] = {}
+        children: list[Learner] = []
 
         # Factory required: plain closure in a loop would capture the same variable reference.
         def make_run_fn(learner_id: Any):
             async def run_learner(queue: asyncio.Queue) -> None:
                 try:
                     child, child_gen = start_child(learner_id, subs[learner_id])
+                    children.append(child)
                     if stream is not None:
                         child._stop_event = self._stop_event  # parent stop() stops the child
                     # aclosing: a cancelled task still closes the child (its finally runs)
@@ -456,6 +454,9 @@ class Learner:
         self._iteration_state = None  # no stale state from an earlier run
         _stop_reason = "max_iter_reached"
         try:
+            # subscribe all children before any pulls a window, so all see the backlog
+            for lid in learner_ids:  # inside try: on_stop on failure
+                subs[lid] = None if stream is None else self._subscribe_stream(stream._subscribe())
             # aclosing: a consumer break must reap the learner tasks before unsubscribing
             async with contextlib.aclosing(
                 _stream_parallel([make_run_fn(lid) for lid in learner_ids])
@@ -466,8 +467,10 @@ class Learner:
                     yield state
             if self.is_stopped:
                 _stop_reason = "stopped"
-            elif stream is not None and stream._exhausted:
-                _stop_reason = "stream_exhausted"
+            elif children and all(
+                getattr(c, "_stop_reason", None) == "stream_exhausted" for c in children
+            ):
+                _stop_reason = "stream_exhausted"  # every child ran out of windows
         except (GeneratorExit, asyncio.CancelledError):
             _stop_reason = "stopped"  # consumer left the async for loop, or cancelled
             raise
@@ -1156,6 +1159,7 @@ class Learner:
             reason: Exit reason — ``"criterion_met"``, ``"max_iter_reached"``,
                 ``"stopped"``, ``"stream_exhausted"``, or ``"error"``.
         """
+        self._stop_reason = reason  # read by a parallel parent
         for tracker in self._trackers:
             try:
                 tracker.on_stop(final_state, reason)

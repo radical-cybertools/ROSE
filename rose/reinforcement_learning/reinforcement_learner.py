@@ -206,6 +206,9 @@ class SequentialReinforcementLearner(ReinforcementLearner):
                 if window == []:
                     _stop_reason = self._window_end_reason()
                     return
+                if sub is not None and self._pending_config is not None:
+                    # set while waiting for the first window: applies to iteration 0
+                    learner_config, self._pending_config = self._pending_config, None
 
                 update_config = self._get_iteration_task_config(
                     self.update_function, learner_config, "update", 0
@@ -667,6 +670,9 @@ class ParallelExperience(ReinforcementLearner):
                 if window == []:
                     _stop_reason = self._window_end_reason()
                     return
+                if sub is not None and self._pending_config is not None:
+                    # set while waiting for the first window: applies to iteration 0
+                    learner_config, self._pending_config = self._pending_config, None
                 window_size = None if window is None else len(window)
 
                 # Pre-loop: collect experiences and update
@@ -681,6 +687,9 @@ class ParallelExperience(ReinforcementLearner):
 
                 # Wait for all environment tasks (extract state later, inside loop)
                 env_results = await asyncio.gather(*env_tasks, return_exceptions=True)
+                if self.is_stopped:
+                    _stop_reason = "stopped"
+                    return
 
                 self.merge_banks()
 

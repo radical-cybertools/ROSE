@@ -601,11 +601,11 @@ class ParallelUQLearner(SeqUQLearner):
             raise ValueError("Either max_iter or stop_criterion_function must be provided.")
 
         # Prepare learner configurations
+        if len(set(learner_names)) != len(learner_names):
+            raise ValueError("learner_names must be unique")
         learner_configs = learner_configs or {name: None for name in learner_names}
         if len(learner_configs) != len(learner_names):
             raise ValueError("learner_configs length must match learner_names")
-        if len(set(learner_names)) != len(learner_names):
-            raise ValueError("learner_names must be unique")
         if set(learner_configs) != set(learner_names):
             raise ValueError("learner_configs keys must match learner_names")
         if stream is not None and skip_pre_loop:

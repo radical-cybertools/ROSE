@@ -277,3 +277,117 @@ async def test_parallel_rl_stop_unblocks_waiting_learners(monkeypatch):
 
     assert await asyncio.wait_for(pending, timeout=5.0) == []
     assert tracker.on_stop.call_args.args[1] == "stopped"
+
+
+# ---------------------------------------------------------------------------
+# Review round 1: stop reasons, first-window config, early stop, validation
+# ---------------------------------------------------------------------------
+
+
+def _parallel_rl(monkeypatch):
+    reg, calls = recorder()
+
+    def child_reg(self, task_obj, deps=None):
+        return reg(task_obj, deps)
+
+    monkeypatch.setattr(SequentialReinforcementLearner, "_register_task", child_reg)
+    learner = ParallelReinforcementLearner(MagicMock(spec=WorkflowEngine))
+    learner.environment_function = task("env")
+    learner.update_function = task("update")
+    tracker = MagicMock()
+    learner._trackers.append(tracker)
+    return learner, calls, tracker
+
+
+@pytest.mark.asyncio
+async def test_parallel_max_iter_with_backlog_is_not_stream_exhausted(monkeypatch):
+    learner, _, tracker = _parallel_rl(monkeypatch)
+    stream = Stream(batch_size=1, sources=numbers(5))
+
+    def slow_reg(self, task_obj, deps=None):
+        # tasks finish after the source is done, so the stream is exhausted at the cap
+        future = asyncio.get_running_loop().create_future()
+        asyncio.get_running_loop().call_later(0.05, future.set_result, {})
+        return future
+
+    monkeypatch.setattr(SequentialReinforcementLearner, "_register_task", slow_reg)
+    states = await collect(learner.start(parallel_learners=2, max_iter=2, stream=stream))
+
+    assert stream._exhausted
+
+    assert len(states) == 4
+    assert tracker.on_stop.call_args.args[1] == "max_iter_reached"
+
+
+@pytest.mark.asyncio
+async def test_parallel_children_exhausted_is_stream_exhausted(monkeypatch):
+    learner, _, tracker = _parallel_rl(monkeypatch)
+    stream = Stream(batch_size=1, sources=numbers(2))
+
+    await collect(learner.start(parallel_learners=2, stream=stream))
+
+    assert tracker.on_stop.call_args.args[1] == "stream_exhausted"
+
+
+@pytest.mark.asyncio
+async def test_parallel_subscribe_failure_notifies_trackers(monkeypatch):
+    learner, _, tracker = _parallel_rl(monkeypatch)
+    stream = Stream(batch_size=1)
+    stream._subscribe = MagicMock(side_effect=RuntimeError("cannot subscribe"))
+
+    with pytest.raises(RuntimeError, match="cannot subscribe"):
+        await collect(learner.start(parallel_learners=2, stream=stream))
+
+    assert tracker.on_stop.call_args.args[1] == "error"
+
+
+@pytest.mark.parametrize("cls", [SequentialReinforcementLearner, ParallelExperience])
+@pytest.mark.asyncio
+async def test_config_set_before_first_window_applies_to_iteration_0(cls):
+    from rose.learner import LearnerConfig, TaskConfig
+
+    learner, calls = make_experience() if cls is ParallelExperience else make_rl()
+    stream = Stream(batch_size=1)
+    pending = asyncio.ensure_future(collect(learner.start(stream=stream, max_iter=1)))
+    await asyncio.sleep(0.05)  # learner waits for its first window
+
+    new = LearnerConfig(update=TaskConfig(args=("new",)))
+    learner.set_next_config(new)
+    await stream.feed(0)
+    states = await pending
+
+    update_args = [args for name, args, _ in calls if name == "update"]
+    assert update_args == [("new",)]
+    assert states[0].current_config is new
+
+
+@pytest.mark.asyncio
+async def test_experience_stop_during_first_environments_skips_update():
+    learner, calls = make_experience()
+    reg = learner._register_task
+
+    def stopping_reg(task_obj, deps=None):
+        if task_obj["name"] == "env":
+            learner.stop()
+        return reg(task_obj, deps)
+
+    learner._register_task = stopping_reg
+    tracker = MagicMock()
+    learner._trackers.append(tracker)
+
+    assert await collect(learner.start(max_iter=2)) == []
+    assert not [c for c in calls if c[0] == "update"]
+    learner.merge_banks.assert_not_called()
+    assert tracker.on_stop.call_args.args[1] == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_parallel_uq_duplicate_names_reported_as_such():
+    learner = ParallelUQLearner(MagicMock(spec=WorkflowEngine))
+    learner.simulation_function = task("sim")
+    learner.training_function = task("train")
+    learner.prediction_function = task("pred")
+    learner.active_learn_function = task("acl")
+
+    with pytest.raises(ValueError, match="unique"):
+        await collect(learner.start(learner_names=["a", "a"], model_names=["m"], max_iter=1))
