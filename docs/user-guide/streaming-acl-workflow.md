@@ -111,7 +111,9 @@ or, for the sequential and parallel learners, to the update task with
 |---|---|
 | sequential, environment | `environment(window, *args[, criterion_result])` |
 | sequential, `skip_environment_step` | `update(window, *args[, criterion_result])` |
+| `ParallelReinforcementLearner` | every learner gets every window, as the sequential learner (with or without `skip_environment_step`) |
 | `ParallelExperience` | every environment task gets its own copy of the window list: `environment(window, *args[, criterion_result])` |
 
 The criterion gates publishing as for the active learners; without a criterion
-every window's model is ready.
+every window's model is ready. A `ParallelExperience` window whose environment
+task failed is never ready.

@@ -12,8 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Streaming for UQ and RL learners**: `SeqUQLearner`, `ParallelUQLearner`,
   `SequentialReinforcementLearner`, `ParallelReinforcementLearner` and `ParallelExperience`
   accept `start(stream=...)` with the same semantics as the active learners.
-- **`skip_environment_step`** for `ParallelReinforcementLearner` (passed through to its
-  learners; was dropped).
+- **`skip_environment_step`** for `ParallelReinforcementLearner.start()` (passed through to
+  its learners; was dropped).
 
 ### Changed
 - **`LearnerConfig` task fields accept a callable** `(iteration) -> TaskConfig` (or an
@@ -42,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   iterations and stop reasons like the other learners.
 - **`ParallelUQLearner` / `ParallelReinforcementLearner`** reported `"max_iter_reached"` on a
   consumer break or cancellation; they now report `"stopped"` and reap their learner tasks.
+  `SeqUQLearner`, `SequentialReinforcementLearner` and `ParallelExperience` also report
+  `"stopped"` on a consumer break (`"criterion_met"` if the last state had `should_stop`).
 - **Task kwargs aliasing**: per-task kwargs added by a learner (e.g. UQ's `--model_name`) no
   longer leak into the shared `LearnerConfig` or the registered task function's defaults.
 

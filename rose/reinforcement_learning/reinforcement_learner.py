@@ -726,8 +726,12 @@ class ParallelExperience(ReinforcementLearner):
 
                 # Extract state from env/update results
                 # (prepared in previous iteration or pre-loop)
+                env_failed = False  # a failed environment never publishes its model
                 for env_result in env_results:
-                    if not isinstance(env_result, BaseException):
+                    if isinstance(env_result, BaseException):
+                        env_failed = True
+                        print(f"Environment task failed: {env_result!r}")
+                    else:
                         self._extract_state_from_result(env_result)
                 if update_result is not None:
                     self._extract_state_from_result(update_result)
@@ -765,7 +769,9 @@ class ParallelExperience(ReinforcementLearner):
                     metric_value=metric_value,
                     should_stop=should_stop,
                     current_config=learner_config,
-                    model_ready=sub is not None and (should_stop or not self.criterion_function),
+                    model_ready=sub is not None
+                    and not env_failed
+                    and (should_stop or not self.criterion_function),
                 )
                 last_should_stop = should_stop
 
@@ -1075,7 +1081,6 @@ class ParallelReinforcementLearner(ReinforcementLearner):
         max_iter: int = 0,
         skip_pre_loop: bool = False,
         learner_configs: list[LearnerConfig | None] | None = None,
-        skip_environment_step: bool = False,
         stream: Stream | None = None,
     ) -> list[Any]:
         """Run parallel reinforcement learning to completion.
@@ -1089,7 +1094,6 @@ class ParallelReinforcementLearner(ReinforcementLearner):
             max_iter: Maximum number of iterations for each learner.
             skip_pre_loop: If True, skips initial environment and update phases.
             learner_configs: Configuration objects for each learner.
-            skip_environment_step: See :meth:`start`.
             stream: Optional Stream, see :meth:`start`.
 
         Returns:
@@ -1106,7 +1110,6 @@ class ParallelReinforcementLearner(ReinforcementLearner):
             max_iter=max_iter,
             skip_pre_loop=skip_pre_loop,
             learner_configs=learner_configs,
-            skip_environment_step=skip_environment_step,
             stream=stream,
         ):
             final_states[state.learner_id] = state

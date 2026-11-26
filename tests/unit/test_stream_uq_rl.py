@@ -391,3 +391,27 @@ async def test_parallel_uq_duplicate_names_reported_as_such():
 
     with pytest.raises(ValueError, match="unique"):
         await collect(learner.start(learner_names=["a", "a"], model_names=["m"], max_iter=1))
+
+
+@pytest.mark.asyncio
+async def test_experience_failed_environment_is_not_published():
+    learner, calls = make_experience()
+    reg = learner._register_task
+
+    def failing_reg(task_obj, deps=None):
+        if task_obj["name"] == "env" and task_obj["args"][0] == [0]:
+            reg(task_obj, deps)
+            future = asyncio.get_running_loop().create_future()
+            future.set_exception(RuntimeError("env failed"))
+            return future
+        return reg(task_obj, deps)
+
+    learner._register_task = failing_reg
+    published = []
+    learner.on_model_ready(published.append)
+    stream = Stream(batch_size=1, sources=numbers(2))
+
+    states = await collect(learner.start(stream=stream))
+
+    assert [s.model_ready for s in states] == [False, True]
+    assert published == [states[1]]
