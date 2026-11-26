@@ -1,4 +1,6 @@
 import asyncio
+import contextlib
+import dataclasses
 import inspect
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
@@ -12,6 +14,7 @@ from radical.asyncflow import (
 )
 
 from .metrics import LearningMetrics as Metrics
+from .stream import Stream, _Subscription
 from .tracking import CriterionManifest, PipelineManifest, TaskManifest, TrackerBase
 
 
@@ -346,6 +349,7 @@ class Learner:
         self._state_callbacks: list[Callable[[str, Any], None]] = []
 
         self._stop_event = asyncio.Event()
+        self._stop_requested = False  # stop() was called, not only an internal halt
 
         self._trackers: list[TrackerBase] = []
         self._iteration_state: IterationState | None = None
@@ -360,6 +364,11 @@ class Learner:
 
     def stop(self) -> None:
         """Signal the learner to stop execution as soon as possible."""
+        self._stop_requested = True
+        self._halt()
+
+    def _halt(self) -> None:
+        """Stop the current run; unlike stop(), a parallel parent undoes it when the run ends."""
         self._stop_event.set()
         for sub in self._subscriptions:
             sub.wake()
@@ -383,6 +392,126 @@ class Learner:
                     await result
             except Exception as e:
                 print(f"on_model_ready callback failed: {e}")
+
+    # ------------------------------------------------------------------
+    # Stream helpers, shared by all stream-capable learners
+    # ------------------------------------------------------------------
+
+    def _subscribe_stream(self, stream: "Stream | _Subscription | None") -> "_Subscription | None":
+        """Subscribe to a stream (parallel parents pass a ready subscription); stop() wakes it."""
+        if stream is None:
+            return None
+        sub = stream if isinstance(stream, _Subscription) else stream._subscribe()
+        self._subscriptions.append(sub)
+        if self.is_stopped:
+            sub.wake()  # stop() came before the subscription existed
+        return sub
+
+    def _release_stream(self, sub: "_Subscription | None") -> None:
+        if sub is not None:
+            sub.unsubscribe()
+            self._subscriptions.remove(sub)
+
+    async def _run_parallel_children(
+        self,
+        learner_ids: list[Any],
+        start_child: Callable[[Any, "_Subscription | None"], tuple["Learner", AsyncIterator]],
+        stream: "Stream | None",
+        name: str,
+    ) -> AsyncIterator[IterationState]:
+        """Run parallel children and stream their states, tagged with ``learner_id``.
+
+        ``start_child(learner_id, sub)`` creates a child and returns it with its
+        ``start(...)`` generator. In stream mode every child gets its own
+        subscription, shares the parent's stop event, and a failing child stops
+        all others. Trackers and ``on_model_ready`` callbacks of the parent fire.
+        """
+        subs: dict[Any, _Subscription | None] = {}
+        children: list[Learner] = []
+
+        # Factory required: plain closure in a loop would capture the same variable reference.
+        def make_run_fn(learner_id: Any):
+            async def run_learner(queue: asyncio.Queue) -> None:
+                try:
+                    child, child_gen = start_child(learner_id, subs[learner_id])
+                    children.append(child)
+                    if stream is not None:
+                        child._stop_event = self._stop_event  # parent stop() stops the child
+                    # aclosing: a cancelled task still closes the child (its finally runs)
+                    async with contextlib.aclosing(child_gen) as child_states:
+                        async for state in child_states:
+                            if self.is_stopped:
+                                child.stop()
+                            state = dataclasses.replace(state, learner_id=learner_id)
+                            if state.model_ready:
+                                await self._notify_model_ready(state)
+                            await queue.put(("state", state))
+                    self._collect_child_results(learner_id, child)
+                except Exception as e:
+                    print(f"[{name}-{learner_id}] failed with error: {e}")
+                    await queue.put(("error", e))
+                    if stream is not None:
+                        self._halt()  # others would wait for windows forever
+                finally:
+                    await queue.put(("done", None))
+
+            return run_learner
+
+        self._iteration_state = None  # no stale state from an earlier run
+        _stop_reason = "max_iter_reached"
+        try:
+            # subscribe all children before any pulls a window, so all see the backlog
+            for lid in learner_ids:  # inside try: on_stop on failure
+                subs[lid] = None if stream is None else self._subscribe_stream(stream._subscribe())
+            # aclosing: a consumer break must reap the learner tasks before unsubscribing
+            async with contextlib.aclosing(
+                _stream_parallel([make_run_fn(lid) for lid in learner_ids])
+            ) as states:
+                async for state in states:
+                    self._track_parallel_state(state)
+                    self._notify_trackers_iteration(state)
+                    yield state
+            if self.is_stopped:
+                _stop_reason = "stopped"
+            else:  # every child ended the same way: stream ran out, or criterion met
+                reasons = {getattr(c, "_stop_reason", None) for c in children}
+                if len(reasons) == 1 and reasons <= {"stream_exhausted", "criterion_met"}:
+                    _stop_reason = reasons.pop()
+        except (GeneratorExit, asyncio.CancelledError):
+            _stop_reason = "stopped"  # consumer left the async for loop, or cancelled
+            raise
+        except Exception:
+            _stop_reason = "error"
+            raise
+        finally:
+            for sub in subs.values():
+                self._release_stream(sub)
+            if self.is_stopped and not self._stop_requested:
+                self._stop_event.clear()  # a failed run must not stop the next one
+            self._notify_trackers_stop(self._iteration_state, _stop_reason)
+
+    def _collect_child_results(self, learner_id: Any, child: "Learner") -> None:
+        """Keep a finished parallel child's per-iteration results."""
+        self.metric_values_per_iteration[f"learner-{learner_id}"] = (
+            child.metric_values_per_iteration
+        )
+
+    def _window_end_reason(self) -> str:
+        """Stop reason for an empty window: stop() or stream exhaustion."""
+        return "stopped" if self.is_stopped else "stream_exhausted"
+
+    @staticmethod
+    async def _pull_window(sub: "_Subscription | None") -> list[Any] | None:
+        """Next window, None without stream; empty means stopped or exhausted."""
+        return await sub.next_window() if sub is not None else None
+
+    @staticmethod
+    def _inject_window(window: list[Any] | None, task_config: dict[str, Any]) -> int | None:
+        """Prepend the window to the task's args; return its size (None without stream)."""
+        if window is None:
+            return None
+        task_config["args"] = (window, *task_config["args"])
+        return len(window)
 
     def _get_iteration_task_config(
         self,
@@ -1038,6 +1167,7 @@ class Learner:
             reason: Exit reason — ``"criterion_met"``, ``"max_iter_reached"``,
                 ``"stopped"``, ``"stream_exhausted"``, or ``"error"``.
         """
+        self._stop_reason = reason  # read by a parallel parent
         for tracker in self._trackers:
             try:
                 tracker.on_stop(final_state, reason)

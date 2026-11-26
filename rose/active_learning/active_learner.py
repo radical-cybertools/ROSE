@@ -1,6 +1,5 @@
 import asyncio
 import contextlib
-import dataclasses
 import itertools
 import warnings
 from collections.abc import AsyncIterator, Iterator
@@ -8,7 +7,7 @@ from typing import Any
 
 from radical.asyncflow import WorkflowEngine
 
-from ..learner import IterationState, Learner, LearnerConfig, _stream_parallel
+from ..learner import IterationState, Learner, LearnerConfig
 from ..stream import Stream, _Subscription
 
 
@@ -65,7 +64,7 @@ class SequentialActiveLearner(Learner):
         skip_pre_loop: bool = False,
         skip_simulation_step: bool = False,
         initial_config: LearnerConfig | None = None,
-        stream: Stream | None = None,
+        stream: Stream | _Subscription | None = None,
     ) -> AsyncIterator[IterationState]:
         """Start the learner and yield state at each iteration.
 
@@ -128,7 +127,9 @@ class SequentialActiveLearner(Learner):
         if not self.training_function or not self.active_learn_function:
             raise ValueError("Training and Active Learning functions must be set!")
         if max_iter == 0 and not self.criterion_function and stream is None:
-            raise ValueError("Either max_iter > 0 or criterion_function must be provided.")
+            raise ValueError(
+                "Either max_iter > 0 or criterion_function must be provided (or a stream)."
+            )
         if stream is not None and skip_pre_loop:
             raise ValueError("stream cannot be combined with skip_pre_loop")
 
@@ -139,11 +140,6 @@ class SequentialActiveLearner(Learner):
 
         # a Subscription is passed in by ParallelActiveLearner
         sub = None
-        if stream is not None:
-            sub = stream if isinstance(stream, _Subscription) else stream._subscribe()
-            self._subscriptions.append(sub)
-            if self.is_stopped:
-                sub.wake()  # stop() came before the subscription existed
         window_size: int | None = None
         last_should_stop = False  # of this run
 
@@ -160,11 +156,15 @@ class SequentialActiveLearner(Learner):
         train_result: Any = None
 
         try:
+            sub = self._subscribe_stream(stream)  # inside try: on_stop on failure
             if not skip_pre_loop:
                 window = await self._pull_window(sub)
                 if window == []:
-                    _stop_reason = "stopped" if self.is_stopped else "stream_exhausted"
+                    _stop_reason = self._window_end_reason()
                     return
+                if sub is not None and self._pending_config is not None:
+                    # set while waiting for the first window: applies to iteration 0
+                    learner_config, self._pending_config = self._pending_config, None
 
                 train_config = self._get_iteration_task_config(
                     self.training_function, learner_config, "training", 0
@@ -285,7 +285,7 @@ class SequentialActiveLearner(Learner):
                 # Wait for data first, so a config set meanwhile applies to the whole iteration
                 window = await self._pull_window(sub)
                 if window == []:
-                    _stop_reason = "stopped" if self.is_stopped else "stream_exhausted"
+                    _stop_reason = self._window_end_reason()
                     break
 
                 # Prepare next iteration using potentially updated config
@@ -331,23 +331,8 @@ class SequentialActiveLearner(Learner):
             _stop_reason = "error"
             raise
         finally:
-            if sub is not None:
-                sub.unsubscribe()
-                self._subscriptions.remove(sub)
+            self._release_stream(sub)
             self._notify_trackers_stop(self._iteration_state, _stop_reason)
-
-    @staticmethod
-    async def _pull_window(sub: _Subscription | None) -> list[Any] | None:
-        """Next window, None without stream; empty means stopped or exhausted."""
-        return await sub.next_window() if sub is not None else None
-
-    @staticmethod
-    def _inject_window(window: list[Any] | None, task_config: dict[str, Any]) -> int | None:
-        """Prepend the window to the task's args; return its size (None without stream)."""
-        if window is None:
-            return None
-        task_config["args"] = (window, *task_config["args"])
-        return len(window)
 
     def set_next_config(self, config: LearnerConfig) -> None:
         """Set configuration for the next iteration.
@@ -545,8 +530,8 @@ class ParallelActiveLearner(Learner):
                 step and the learner will consider a simulation pool already exist.
             stream: Optional Stream; every learner receives every streamed item
                 (see SequentialActiveLearner.start). on_model_ready callbacks
-                registered on this learner fire with ``learner_id`` set. A
-                failing learner stops all others.
+                registered on this learner fire with ``learner_id`` set. In
+                stream mode a failing learner stops all others.
 
         Yields:
             IterationState for each iteration of each learner, in arrival order.
@@ -572,75 +557,25 @@ class ParallelActiveLearner(Learner):
         if stream is not None and skip_pre_loop:
             raise ValueError("stream cannot be combined with skip_pre_loop")
 
-        # subscribe all learners before any pulls a window, so all see the backlog
-        subs = [stream._subscribe() if stream is not None else None for _ in learner_configs]
-        self._subscriptions.extend(sub for sub in subs if sub is not None)
-
         print(f"Starting Parallel Active Learning with {parallel_learners} learners")
 
-        # Factory required: plain closure in a loop would capture the same variable reference.
-        def make_run_fn(learner_id: int):
-            async def run_learner(queue: asyncio.Queue) -> None:
-                try:
-                    sequential_learner: SequentialActiveLearner = self._create_sequential_learner(
-                        learner_id, learner_configs[learner_id]
-                    )
-                    if stream is not None:
-                        # parent stop() wakes the subscription and stops the learner
-                        sequential_learner._stop_event = self._stop_event
-                    async for state in sequential_learner.start(
-                        max_iter=max_iter,
-                        skip_pre_loop=skip_pre_loop,
-                        skip_simulation_step=skip_simulation_step,
-                        initial_config=learner_configs[learner_id],
-                        stream=subs[learner_id],
-                    ):
-                        if self.is_stopped:
-                            sequential_learner.stop()
-                        state = dataclasses.replace(state, learner_id=learner_id)
-                        if state.model_ready:
-                            await self._notify_model_ready(state)
-                        await queue.put(("state", state))
-                    self.metric_values_per_iteration[f"learner-{learner_id}"] = (
-                        sequential_learner.metric_values_per_iteration
-                    )
-                except Exception as e:
-                    print(f"[ActiveLearner-{learner_id}] failed with error: {e}")
-                    await queue.put(("error", e))
-                    if stream is not None:
-                        self.stop()  # others would wait for windows forever
-                finally:
-                    await queue.put(("done", None))
+        def start_child(learner_id: int, sub: Any) -> tuple[Learner, AsyncIterator]:
+            child = self._create_sequential_learner(learner_id, learner_configs[learner_id])
+            return child, child.start(
+                max_iter=max_iter,
+                skip_pre_loop=skip_pre_loop,
+                skip_simulation_step=skip_simulation_step,
+                initial_config=learner_configs[learner_id],
+                stream=sub,
+            )
 
-            return run_learner
-
-        self._iteration_state = None  # no stale state from an earlier run
-        _stop_reason = "max_iter_reached"
-        try:
-            # aclosing: a consumer break must reap the learner tasks before unsubscribing
-            async with contextlib.aclosing(
-                _stream_parallel([make_run_fn(i) for i in range(parallel_learners)])
-            ) as states:
-                async for state in states:
-                    self._track_parallel_state(state)
-                    self._notify_trackers_iteration(state)
-                    yield state
-            if self.is_stopped:
-                _stop_reason = "stopped"
-            elif stream is not None and stream._exhausted:
-                _stop_reason = "stream_exhausted"
-        except (GeneratorExit, asyncio.CancelledError):
-            _stop_reason = "stopped"  # consumer left the async for loop, or cancelled
-            raise
-        except Exception:
-            _stop_reason = "error"
-            raise
-        finally:
-            for sub in subs:
-                if sub is not None:
-                    sub.unsubscribe()
-                    self._subscriptions.remove(sub)
-            self._notify_trackers_stop(self._iteration_state, _stop_reason)
+        async with contextlib.aclosing(
+            self._run_parallel_children(
+                list(range(parallel_learners)), start_child, stream, "ActiveLearner"
+            )
+        ) as states:
+            async for state in states:
+                yield state
 
     async def teach(
         self,
