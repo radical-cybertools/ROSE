@@ -44,6 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   consumer break or cancellation; they now report `"stopped"` and reap their learner tasks.
   `SeqUQLearner`, `SequentialReinforcementLearner` and `ParallelExperience` also report
   `"stopped"` on a consumer break (`"criterion_met"` if the last state had `should_stop`).
+- **Parallel learners' stop reason** comes from their learners: `"criterion_met"` or
+  `"stream_exhausted"` when all learners ended that way. In stream mode a failing learner
+  stops the others for that run only; the next `start()` runs normally.
 - **Task kwargs aliasing**: per-task kwargs added by a learner (e.g. UQ's `--model_name`) no
   longer leak into the shared `LearnerConfig` or the registered task function's defaults.
 

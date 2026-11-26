@@ -423,6 +423,8 @@ class Learner:
         subs: dict[Any, _Subscription | None] = {}
         children: list[Learner] = []
 
+        halted_on_error = False  # this run set the stop event itself, not the user
+
         # Factory required: plain closure in a loop would capture the same variable reference.
         def make_run_fn(learner_id: Any):
             async def run_learner(queue: asyncio.Queue) -> None:
@@ -444,7 +446,9 @@ class Learner:
                 except Exception as e:
                     print(f"[{name}-{learner_id}] failed with error: {e}")
                     await queue.put(("error", e))
-                    if stream is not None:
+                    if stream is not None and not self.is_stopped:
+                        nonlocal halted_on_error
+                        halted_on_error = True
                         self.stop()  # others would wait for windows forever
                 finally:
                     await queue.put(("done", None))
@@ -467,10 +471,10 @@ class Learner:
                     yield state
             if self.is_stopped:
                 _stop_reason = "stopped"
-            elif children and all(
-                getattr(c, "_stop_reason", None) == "stream_exhausted" for c in children
-            ):
-                _stop_reason = "stream_exhausted"  # every child ran out of windows
+            else:  # every child ended the same way: stream ran out, or criterion met
+                reasons = {getattr(c, "_stop_reason", None) for c in children}
+                if len(reasons) == 1 and reasons <= {"stream_exhausted", "criterion_met"}:
+                    _stop_reason = reasons.pop()
         except (GeneratorExit, asyncio.CancelledError):
             _stop_reason = "stopped"  # consumer left the async for loop, or cancelled
             raise
@@ -480,6 +484,8 @@ class Learner:
         finally:
             for sub in subs.values():
                 self._release_stream(sub)
+            if halted_on_error:
+                self._stop_event.clear()  # a failed run must not stop the next one
             self._notify_trackers_stop(self._iteration_state, _stop_reason)
 
     def _collect_child_results(self, learner_id: Any, child: "Learner") -> None:

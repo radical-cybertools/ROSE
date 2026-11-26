@@ -415,3 +415,49 @@ async def test_experience_failed_environment_is_not_published():
 
     assert [s.model_ready for s in states] == [False, True]
     assert published == [states[1]]
+
+
+@pytest.mark.asyncio
+async def test_parallel_child_failure_does_not_stop_the_next_run(monkeypatch):
+    learner, _, tracker = _parallel_rl(monkeypatch)
+    reg, _ = recorder()
+    failed = []
+
+    def failing_once(self, task_obj, deps=None):
+        if task_obj["name"] == "env" and not failed:
+            failed.append(True)
+            raise RuntimeError("env failed")
+        return reg(task_obj, deps)
+
+    monkeypatch.setattr(SequentialReinforcementLearner, "_register_task", failing_once)
+    first = Stream(batch_size=1)  # never closed: only the error stop ends this run
+    await first.feed(0)
+    with pytest.raises(RuntimeError, match="env failed"):
+        await collect(learner.start(parallel_learners=2, stream=first))
+
+    assert not learner.is_stopped
+    states = await collect(
+        learner.start(parallel_learners=2, stream=Stream(batch_size=1, sources=numbers(1)))
+    )
+    assert len(states) == 2
+    assert tracker.on_stop.call_args.args[1] == "stream_exhausted"
+
+
+@pytest.mark.asyncio
+async def test_parallel_all_children_criterion_met(monkeypatch):
+    reg, _ = recorder(lambda task_obj, n: 0.5)  # below threshold: criterion met at once
+
+    def child_reg(self, task_obj, deps=None):
+        return reg(task_obj, deps)
+
+    monkeypatch.setattr(SequentialReinforcementLearner, "_register_task", child_reg)
+    learner = ParallelReinforcementLearner(MagicMock(spec=WorkflowEngine))
+    learner.environment_function = task("env")
+    learner.update_function = task("update")
+    learner.criterion_function = criterion()
+    tracker = MagicMock()
+    learner._trackers.append(tracker)
+
+    await collect(learner.start(parallel_learners=2))
+
+    assert tracker.on_stop.call_args.args[1] == "criterion_met"
