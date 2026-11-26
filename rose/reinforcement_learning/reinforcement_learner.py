@@ -1,6 +1,5 @@
 import asyncio
 import contextlib
-import dataclasses
 import itertools
 import warnings
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -10,7 +9,7 @@ from typing import Any
 import typeguard
 from radical.asyncflow import WorkflowEngine
 
-from rose.learner import IterationState, Learner, LearnerConfig, _stream_parallel
+from rose.learner import IterationState, Learner, LearnerConfig
 from rose.stream import Stream, _Subscription
 
 
@@ -605,7 +604,6 @@ class ParallelExperience(ReinforcementLearner):
         max_iter: int = 0,
         skip_pre_loop: bool = False,
         initial_config: LearnerConfig | None = None,
-        skip_environment_step: bool = False,
         stream: Stream | None = None,
     ) -> AsyncIterator[IterationState]:
         """Start the learner and yield state at each iteration.
@@ -621,12 +619,9 @@ class ParallelExperience(ReinforcementLearner):
                 and update phases before the main learning loop.
             initial_config: Initial configuration object. Can be modified
                 between iterations via set_next_config().
-            skip_environment_step: If True, no environment tasks run and no
-                experience banks are merged; the update task runs alone.
             stream: Optional :class:`~rose.stream.Stream`. Each iteration waits
                 for a window, passed as first argument to every environment task
-                (each gets its own list; items are shared), or to the update task with
-                ``skip_environment_step``. A met criterion marks the state
+                (each gets its own list; items are shared). A met criterion marks the state
                 ``model_ready`` (always set without a criterion) and fires
                 :meth:`on_model_ready` instead of ending the loop.
 
@@ -639,9 +634,7 @@ class ParallelExperience(ReinforcementLearner):
             ValueError: If neither max_iter nor criterion_function is provided.
         """
         # Validation
-        if (not skip_environment_step and not self.environment_functions) or (
-            not self.update_function
-        ):
+        if not self.environment_functions or not self.update_function:
             raise ValueError("Environment and Update functions must be set!")
 
         if not max_iter and not self.criterion_function and stream is None:
@@ -676,27 +669,24 @@ class ParallelExperience(ReinforcementLearner):
                     return
                 window_size = None if window is None else len(window)
 
-                if not skip_environment_step:
-                    # Pre-loop: collect experiences and update
-                    env_tasks = []
-                    for env_name, env_func in self.environment_functions.items():
-                        env_config = self._get_iteration_task_config(
-                            env_func, learner_config, f"environment_{env_name}", 0
-                        )
-                        self._inject_window(None if window is None else list(window), env_config)
-                        env_task = self._register_task(env_config)
-                        env_tasks.append(env_task)
+                # Pre-loop: collect experiences and update
+                env_tasks = []
+                for env_name, env_func in self.environment_functions.items():
+                    env_config = self._get_iteration_task_config(
+                        env_func, learner_config, f"environment_{env_name}", 0
+                    )
+                    self._inject_window(None if window is None else list(window), env_config)
+                    env_task = self._register_task(env_config)
+                    env_tasks.append(env_task)
 
-                    # Wait for all environment tasks (extract state later, inside loop)
-                    env_results = await asyncio.gather(*env_tasks, return_exceptions=True)
+                # Wait for all environment tasks (extract state later, inside loop)
+                env_results = await asyncio.gather(*env_tasks, return_exceptions=True)
 
-                    self.merge_banks()
+                self.merge_banks()
 
                 update_config = self._get_iteration_task_config(
                     self.update_function, learner_config, "update", 0
                 )
-                if skip_environment_step:
-                    self._inject_window(window, update_config)
                 update_task = self._register_task(update_config)
 
                 # Await update result (extract state later, inside loop)
@@ -792,35 +782,29 @@ class ParallelExperience(ReinforcementLearner):
                 window_size = None if window is None else len(window)
 
                 next_config = self._pending_config or learner_config
-                env_results = []
-                if not skip_environment_step:
-                    # Collect experiences from parallel environments for next iteration
-                    env_tasks = []
-                    for env_name, env_func in self.environment_functions.items():
-                        next_env_config = self._get_iteration_task_config(
-                            env_func, next_config, f"environment_{env_name}", i + 1
-                        )
-                        self._inject_window(
-                            None if window is None else list(window), next_env_config
-                        )
-                        env_task = self._register_task(next_env_config, deps=stop_task)
-                        env_tasks.append(env_task)
+                # Collect experiences from parallel environments for next iteration
+                env_tasks = []
+                for env_name, env_func in self.environment_functions.items():
+                    next_env_config = self._get_iteration_task_config(
+                        env_func, next_config, f"environment_{env_name}", i + 1
+                    )
+                    self._inject_window(None if window is None else list(window), next_env_config)
+                    env_task = self._register_task(next_env_config, deps=stop_task)
+                    env_tasks.append(env_task)
 
-                    # Wait for all environment tasks (extract state in next iteration)
-                    env_results = await asyncio.gather(*env_tasks, return_exceptions=True)
-                    if self.is_stopped:
-                        _stop_reason = "stopped"
-                        break
+                # Wait for all environment tasks (extract state in next iteration)
+                env_results = await asyncio.gather(*env_tasks, return_exceptions=True)
+                if self.is_stopped:
+                    _stop_reason = "stopped"
+                    break
 
-                    # Merge all collected experiences
-                    self.merge_banks()
+                # Merge all collected experiences
+                self.merge_banks()
 
                 # Prepare next iteration update with configuration
                 next_update_config = self._get_iteration_task_config(
                     self.update_function, next_config, "update", i + 1
                 )
-                if skip_environment_step:
-                    self._inject_window(window, next_update_config)
                 update_task = self._register_task(next_update_config)
 
                 # Await update result (extract state in next iteration)
@@ -862,7 +846,6 @@ class ParallelExperience(ReinforcementLearner):
         max_iter: int = 0,
         skip_pre_loop: bool = False,
         learner_config: LearnerConfig | None = None,
-        skip_environment_step: bool = False,
         stream: Stream | None = None,
     ) -> IterationState | None:
         """Run parallel experience RL loop to completion.
@@ -877,7 +860,6 @@ class ParallelExperience(ReinforcementLearner):
             skip_pre_loop: If True, skips the initial environment collection
                 and update phases.
             learner_config: Configuration for the learner.
-            skip_environment_step: See :meth:`start`.
             stream: Optional Stream, see :meth:`start`.
 
         Returns:
@@ -894,7 +876,6 @@ class ParallelExperience(ReinforcementLearner):
             max_iter=max_iter,
             skip_pre_loop=skip_pre_loop,
             initial_config=learner_config,
-            skip_environment_step=skip_environment_step,
             stream=stream,
         ):
             final_state = state
@@ -1059,69 +1040,25 @@ class ParallelReinforcementLearner(ReinforcementLearner):
         if stream is not None and skip_pre_loop:
             raise ValueError("stream cannot be combined with skip_pre_loop")
 
-        subs = self._subscribe_children(stream, parallel_learners)
-
         print(f"Starting Parallel Reinforcement Learning with {parallel_learners} learners")
 
-        # Factory required: plain closure in a loop would capture the same variable reference.
-        def make_run_fn(learner_id: int):
-            async def run_learner(queue: asyncio.Queue) -> None:
-                try:
-                    sequential_learner: SequentialReinforcementLearner = (
-                        self._create_sequential_learner(learner_id, learner_configs[learner_id])
-                    )
-                    self._adopt_child(sequential_learner, stream)
-                    # aclosing: a cancelled task still closes the child (its finally runs)
-                    async with contextlib.aclosing(
-                        sequential_learner.start(
-                            max_iter=max_iter,
-                            skip_pre_loop=skip_pre_loop,
-                            skip_environment_step=skip_environment_step,
-                            initial_config=learner_configs[learner_id],
-                            stream=subs[learner_id],
-                        )
-                    ) as child_states:
-                        async for state in child_states:
-                            if self.is_stopped:
-                                sequential_learner.stop()
-                            state = dataclasses.replace(state, learner_id=learner_id)
-                            if state.model_ready:
-                                await self._notify_model_ready(state)
-                            await queue.put(("state", state))
-                    self.metric_values_per_iteration[f"learner-{learner_id}"] = (
-                        sequential_learner.metric_values_per_iteration
-                    )
-                except Exception as e:
-                    print(f"[RLLearner-{learner_id}] failed with error: {e}")
-                    await queue.put(("error", e))
-                    if stream is not None:
-                        self.stop()  # others would wait for windows forever
-                finally:
-                    await queue.put(("done", None))
+        def start_child(learner_id: int, sub: Any) -> tuple[Learner, AsyncIterator]:
+            child = self._create_sequential_learner(learner_id, learner_configs[learner_id])
+            return child, child.start(
+                max_iter=max_iter,
+                skip_pre_loop=skip_pre_loop,
+                skip_environment_step=skip_environment_step,
+                initial_config=learner_configs[learner_id],
+                stream=sub,
+            )
 
-            return run_learner
-
-        self._iteration_state = None  # no stale state from an earlier run
-        _stop_reason = "max_iter_reached"
-        try:
-            # aclosing: a consumer break must reap the learner tasks before unsubscribing
-            async with contextlib.aclosing(
-                _stream_parallel([make_run_fn(i) for i in range(parallel_learners)])
-            ) as states:
-                async for state in states:
-                    self._track_parallel_state(state)
-                    self._notify_trackers_iteration(state)
-                    yield state
-            _stop_reason = self._parallel_stop_reason(stream, _stop_reason)
-        except (GeneratorExit, asyncio.CancelledError):
-            _stop_reason = "stopped"  # consumer left the async for loop, or cancelled
-            raise
-        except Exception:
-            _stop_reason = "error"
-            raise
-        finally:
-            self._release_children(subs)
-            self._notify_trackers_stop(self._iteration_state, _stop_reason)
+        async with contextlib.aclosing(
+            self._run_parallel_children(
+                list(range(parallel_learners)), start_child, stream, "RLLearner"
+            )
+        ) as states:
+            async for state in states:
+                yield state
 
     async def learn(
         self,

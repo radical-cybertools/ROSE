@@ -11,10 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Streaming for UQ and RL learners**: `SeqUQLearner`, `ParallelUQLearner`,
   `SequentialReinforcementLearner`, `ParallelReinforcementLearner` and `ParallelExperience`
-  accept `start(stream=...)` with the same semantics as the active learners. UQ adds
-  `publish_on="all"|"any"`.
-- **`skip_environment_step`** for `ParallelExperience` (update runs alone) and
-  `ParallelReinforcementLearner` (passed through to its learners; was dropped).
+  accept `start(stream=...)` with the same semantics as the active learners.
+- **`skip_environment_step`** for `ParallelReinforcementLearner` (passed through to its
+  learners; was dropped).
 
 ### Changed
 - **`LearnerConfig` task fields accept a callable** `(iteration) -> TaskConfig` (or an

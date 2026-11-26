@@ -1,5 +1,5 @@
-"""Unit tests for stream mode of the UQ and RL learners: window placement, publish gate
-(incl. UQ publish_on), stop reasons, skip_environment_step and parallel broadcast."""
+"""Unit tests for stream mode of the UQ and RL learners: window placement, publish gate,
+stop reasons, skip_environment_step and parallel broadcast."""
 
 import asyncio
 from unittest.mock import MagicMock
@@ -97,11 +97,8 @@ async def test_uq_window_goes_to_every_model_simulation():
     assert [s.model_ready for s in states] == [True, True]  # no gate configured
 
 
-@pytest.mark.parametrize(
-    ("publish_on", "expected"), [("all", [False, True]), ("any", [True, True])]
-)
 @pytest.mark.asyncio
-async def test_uq_publish_on(publish_on, expected):
+async def test_uq_ready_when_all_models_meet_criterion():
     # iteration 0: only m1 meets the criterion; iteration 1: both do
     def metrics(task_obj, n):
         return 2.0 if n == 2 else 0.5
@@ -109,11 +106,9 @@ async def test_uq_publish_on(publish_on, expected):
     learner, calls = make_uq(metrics)
     stream = Stream(batch_size=1, sources=numbers(2))
 
-    states = await collect(
-        learner.start(model_names=["m1", "m2"], stream=stream, publish_on=publish_on)
-    )
+    states = await collect(learner.start(model_names=["m1", "m2"], stream=stream))
 
-    assert [s.model_ready for s in states] == expected
+    assert [s.model_ready for s in states] == [False, True]
     assert len(windows(calls, "sim")) == 4  # no model retired in stream mode
 
 
@@ -128,13 +123,6 @@ async def test_uq_threshold_in_stream_mode_runs_full_iteration():
     assert len(states) == 2  # one yield per iteration, loop not ended
     assert all(s.model_ready and s.should_stop for s in states)
     assert sum(1 for c in calls if c[0] == "acl") == 2
-
-
-@pytest.mark.asyncio
-async def test_uq_invalid_publish_on():
-    learner, _ = make_uq()
-    with pytest.raises(ValueError, match="publish_on"):
-        await collect(learner.start(model_names=["m1"], stream=Stream(), publish_on="most"))
 
 
 @pytest.mark.asyncio
@@ -223,7 +211,7 @@ async def test_rl_criterion_gates_publishing():
     assert published == [states[0]]
 
 
-def make_experience(skip_env=False):
+def make_experience():
     learner = ParallelExperience(MagicMock(spec=WorkflowEngine))
     learner.environment_functions = {"e1": task("env"), "e2": task("env")}
     learner.update_function = task("update")
@@ -247,18 +235,6 @@ async def test_experience_window_to_every_environment():
     assert envs[0] is not envs[1]
     assert tracker.on_iteration.call_count == len(states) == 2
     assert tracker.on_stop.call_args.args[1] == "stream_exhausted"
-
-
-@pytest.mark.asyncio
-async def test_experience_skip_environment_step():
-    learner, calls = make_experience()
-    stream = Stream(batch_size=1, sources=numbers(2))
-
-    await collect(learner.start(stream=stream, skip_environment_step=True))
-
-    assert windows(calls, "update") == [[0], [1]]
-    assert windows(calls, "env") == []
-    learner.merge_banks.assert_not_called()
 
 
 @pytest.mark.asyncio

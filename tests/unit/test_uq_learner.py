@@ -312,5 +312,5 @@ class TestParallelUQLearner:
 
                 # Verify error was printed
                 mock_print.assert_any_call(
-                    "[Parallel-Learner-l1] Failed with error: Learner failed"
+                    "[Parallel-Learner-l1] failed with error: Learner failed"
                 )

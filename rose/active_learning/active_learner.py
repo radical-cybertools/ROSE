@@ -1,6 +1,5 @@
 import asyncio
 import contextlib
-import dataclasses
 import itertools
 import warnings
 from collections.abc import AsyncIterator, Iterator
@@ -8,7 +7,7 @@ from typing import Any
 
 from radical.asyncflow import WorkflowEngine
 
-from ..learner import IterationState, Learner, LearnerConfig, _stream_parallel
+from ..learner import IterationState, Learner, LearnerConfig
 from ..stream import Stream
 
 
@@ -553,69 +552,25 @@ class ParallelActiveLearner(Learner):
         if stream is not None and skip_pre_loop:
             raise ValueError("stream cannot be combined with skip_pre_loop")
 
-        subs = self._subscribe_children(stream, parallel_learners)
-
         print(f"Starting Parallel Active Learning with {parallel_learners} learners")
 
-        # Factory required: plain closure in a loop would capture the same variable reference.
-        def make_run_fn(learner_id: int):
-            async def run_learner(queue: asyncio.Queue) -> None:
-                try:
-                    sequential_learner: SequentialActiveLearner = self._create_sequential_learner(
-                        learner_id, learner_configs[learner_id]
-                    )
-                    self._adopt_child(sequential_learner, stream)
-                    # aclosing: a cancelled task still closes the child (its finally runs)
-                    async with contextlib.aclosing(
-                        sequential_learner.start(
-                            max_iter=max_iter,
-                            skip_pre_loop=skip_pre_loop,
-                            skip_simulation_step=skip_simulation_step,
-                            initial_config=learner_configs[learner_id],
-                            stream=subs[learner_id],
-                        )
-                    ) as child_states:
-                        async for state in child_states:
-                            if self.is_stopped:
-                                sequential_learner.stop()
-                            state = dataclasses.replace(state, learner_id=learner_id)
-                            if state.model_ready:
-                                await self._notify_model_ready(state)
-                            await queue.put(("state", state))
-                    self.metric_values_per_iteration[f"learner-{learner_id}"] = (
-                        sequential_learner.metric_values_per_iteration
-                    )
-                except Exception as e:
-                    print(f"[ActiveLearner-{learner_id}] failed with error: {e}")
-                    await queue.put(("error", e))
-                    if stream is not None:
-                        self.stop()  # others would wait for windows forever
-                finally:
-                    await queue.put(("done", None))
+        def start_child(learner_id: int, sub: Any) -> tuple[Learner, AsyncIterator]:
+            child = self._create_sequential_learner(learner_id, learner_configs[learner_id])
+            return child, child.start(
+                max_iter=max_iter,
+                skip_pre_loop=skip_pre_loop,
+                skip_simulation_step=skip_simulation_step,
+                initial_config=learner_configs[learner_id],
+                stream=sub,
+            )
 
-            return run_learner
-
-        self._iteration_state = None  # no stale state from an earlier run
-        _stop_reason = "max_iter_reached"
-        try:
-            # aclosing: a consumer break must reap the learner tasks before unsubscribing
-            async with contextlib.aclosing(
-                _stream_parallel([make_run_fn(i) for i in range(parallel_learners)])
-            ) as states:
-                async for state in states:
-                    self._track_parallel_state(state)
-                    self._notify_trackers_iteration(state)
-                    yield state
-            _stop_reason = self._parallel_stop_reason(stream, _stop_reason)
-        except (GeneratorExit, asyncio.CancelledError):
-            _stop_reason = "stopped"  # consumer left the async for loop, or cancelled
-            raise
-        except Exception:
-            _stop_reason = "error"
-            raise
-        finally:
-            self._release_children(subs)
-            self._notify_trackers_stop(self._iteration_state, _stop_reason)
+        async with contextlib.aclosing(
+            self._run_parallel_children(
+                list(range(parallel_learners)), start_child, stream, "ActiveLearner"
+            )
+        ) as states:
+            async for state in states:
+                yield state
 
     async def teach(
         self,

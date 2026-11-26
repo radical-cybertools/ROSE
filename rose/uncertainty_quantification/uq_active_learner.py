@@ -1,7 +1,6 @@
 import asyncio
 import contextlib
 import copy
-import dataclasses
 import itertools
 import warnings
 from collections.abc import AsyncIterator, Iterator
@@ -11,7 +10,7 @@ from radical.asyncflow import WorkflowEngine
 
 from rose.uncertainty_quantification.uq_learner import UQLearner, UQLearnerConfig
 
-from ..learner import IterationState, TaskConfig, _stream_parallel
+from ..learner import IterationState, TaskConfig
 from ..stream import Stream, _Subscription
 
 
@@ -45,7 +44,6 @@ class SeqUQLearner(UQLearner):
         skip_pre_loop: bool = False,
         learning_config: dict[str, UQLearnerConfig] | None = None,
         stream: Stream | _Subscription | None = None,
-        publish_on: str = "all",
     ) -> AsyncIterator[IterationState]:
         """Start the UQ learner and yield state at each iteration.
 
@@ -70,11 +68,9 @@ class SeqUQLearner(UQLearner):
                 for a window, passed to every model's simulation as
                 ``simulation(window, *args)``. Neither the UQ threshold nor the
                 criterion ends the loop or retires models; they mark the state
-                ``model_ready`` and fire :meth:`on_model_ready`. The loop ends on
-                ``stop()``, stream exhaustion, or ``max_iter``.
-            publish_on: Stream mode only: ``"all"`` (default) marks the model
-                ready when all models meet the criterion, ``"any"`` when at least
-                one does. A met UQ threshold always marks it ready.
+                ``model_ready`` (criterion met by all models, or UQ threshold met)
+                and fire :meth:`on_model_ready`. The loop ends on ``stop()``,
+                stream exhaustion, or ``max_iter``.
 
         Yields:
             IterationState containing current iteration info, metrics, and
@@ -107,8 +103,6 @@ class SeqUQLearner(UQLearner):
             raise ValueError("Either max_iter or stop_criterion_function must be provided.")
         if stream is not None and skip_pre_loop:
             raise ValueError("stream cannot be combined with skip_pre_loop")
-        if publish_on not in ("all", "any"):
-            raise ValueError(f"publish_on must be 'all' or 'any', got {publish_on!r}")
 
         # Initialize learner configs if not provided
         learning_config = learning_config or {}
@@ -295,7 +289,6 @@ class SeqUQLearner(UQLearner):
                 # Check stop criterion if configured
                 metric_value: float | None = None
                 should_stop = False
-                should_stop_count = 0  # models that met the criterion this iteration
 
                 if self.criterion_function:
                     stop_tasks = {}
@@ -317,6 +310,7 @@ class SeqUQLearner(UQLearner):
                     model_stop: bool
                     stop_value: float
                     # The pipeline will stop once all models meet the exit criteria.
+                    should_stop_count: int = 0
                     final_results = []
                     for model_name, stop in stops.items():
                         model_stop, stop_value = self._check_stop_criterion(stop)
@@ -346,13 +340,9 @@ class SeqUQLearner(UQLearner):
                             f"with value: {stop_value}"
                         )
 
-                crit_all = should_stop  # all evaluated models met the criterion
                 should_stop = should_stop or uq_met
-                model_ready = False
-                if sub is not None:
-                    crit_gate = crit_all if publish_on == "all" else should_stop_count > 0
-                    no_gate = not self.uncertainty_function and not self.criterion_function
-                    model_ready = bool(no_gate or uq_met or crit_gate)
+                no_gate = not self.uncertainty_function and not self.criterion_function
+                model_ready = sub is not None and (should_stop or no_gate)
 
                 # Build iteration state
                 self._iteration_state = self.build_iteration_state(
@@ -417,7 +407,6 @@ class SeqUQLearner(UQLearner):
         skip_pre_loop: bool = False,
         learning_config: dict[str, UQLearnerConfig] | None = None,
         stream: Stream | None = None,
-        publish_on: str = "all",
     ) -> list[dict[str, Any]]:
         """Run sequential UQ active learning loop to completion.
 
@@ -433,7 +422,6 @@ class SeqUQLearner(UQLearner):
             skip_pre_loop: If True, skips the initial simulation and training.
             learning_config: Configuration for the learner.
             stream: Optional Stream, see :meth:`start`.
-            publish_on: See :meth:`start`.
 
         Returns:
             List of dictionaries containing iteration results with 'iterations',
@@ -455,7 +443,6 @@ class SeqUQLearner(UQLearner):
             skip_pre_loop=skip_pre_loop,
             learning_config=learning_config,
             stream=stream,
-            publish_on=publish_on,
         ):
             # Build result dict in old format
             result_dict = {
@@ -559,7 +546,6 @@ class ParallelUQLearner(SeqUQLearner):
         skip_pre_loop: bool = False,
         learner_configs: dict[str, UQLearnerConfig | None] | None = None,
         stream: Stream | None = None,
-        publish_on: str = "all",
     ) -> AsyncIterator[IterationState]:
         """Run parallel UQ active learning by launching multiple SeqUQLearners.
 
@@ -587,7 +573,6 @@ class ParallelUQLearner(SeqUQLearner):
                 (see SeqUQLearner.start). on_model_ready callbacks registered on
                 this learner fire with ``learner_id`` set. A failing learner
                 stops all others.
-            publish_on: See SeqUQLearner.start.
 
         Yields:
             IterationState for each iteration of each learner, in arrival order.
@@ -625,78 +610,32 @@ class ParallelUQLearner(SeqUQLearner):
             raise ValueError("learner_configs keys must match learner_names")
         if stream is not None and skip_pre_loop:
             raise ValueError("stream cannot be combined with skip_pre_loop")
-        if publish_on not in ("all", "any"):
-            raise ValueError(f"publish_on must be 'all' or 'any', got {publish_on!r}")
-
-        subs = dict(
-            zip(learner_names, self._subscribe_children(stream, len(learner_names)), strict=True)
-        )
 
         print(f"Starting Parallel UQ Active Learning with {len(learner_names)} learners")
 
-        # Factory required: plain closure in a loop would capture the same variable reference.
-        def make_run_fn(learner_name: str):
-            async def run_learner(queue: asyncio.Queue) -> None:
-                try:
-                    sequential_learner: SeqUQLearner = self._create_sequential_learner(learner_name)
-                    self._adopt_child(sequential_learner, stream)
-                    print(f"[Parallel-Learner-{learner_name}] Starting sequential learning")
-                    # aclosing: a cancelled task still closes the child (its finally runs)
-                    async with contextlib.aclosing(
-                        sequential_learner.start(
-                            model_names=model_names,
-                            num_predictions=num_predictions,
-                            max_iter=max_iter,
-                            skip_pre_loop=skip_pre_loop,
-                            learning_config=learner_configs[learner_name],
-                            stream=subs[learner_name],
-                            publish_on=publish_on,
-                        )
-                    ) as child_states:
-                        async for state in child_states:
-                            if self.is_stopped:
-                                sequential_learner.stop()
-                            state = dataclasses.replace(state, learner_id=learner_name)
-                            if state.model_ready:
-                                await self._notify_model_ready(state)
-                            await queue.put(("state", state))
-                    self.metric_values_per_iteration[f"learner-{learner_name}"] = (
-                        sequential_learner.metric_values_per_iteration
-                    )
-                    self.uncertainty_values_per_iteration[f"learner-{learner_name}"] = (
-                        sequential_learner.uncertainty_values_per_iteration
-                    )
-                except Exception as e:
-                    print(f"[Parallel-Learner-{learner_name}] Failed with error: {e}")
-                    await queue.put(("error", e))
-                    if stream is not None:
-                        self.stop()  # others would wait for windows forever
-                finally:
-                    await queue.put(("done", None))
+        def start_child(learner_name: str, sub: Any) -> tuple[SeqUQLearner, AsyncIterator]:
+            child = self._create_sequential_learner(learner_name)
+            print(f"[Parallel-Learner-{learner_name}] Starting sequential learning")
+            return child, child.start(
+                model_names=model_names,
+                num_predictions=num_predictions,
+                max_iter=max_iter,
+                skip_pre_loop=skip_pre_loop,
+                learning_config=learner_configs[learner_name],
+                stream=sub,
+            )
 
-            return run_learner
+        async with contextlib.aclosing(
+            self._run_parallel_children(learner_names, start_child, stream, "Parallel-Learner")
+        ) as states:
+            async for state in states:
+                yield state
 
-        self._iteration_state = None  # no stale state from an earlier run
-        _stop_reason = "max_iter_reached"
-        try:
-            # aclosing: a consumer break must reap the learner tasks before unsubscribing
-            async with contextlib.aclosing(
-                _stream_parallel([make_run_fn(name) for name in learner_names])
-            ) as states:
-                async for state in states:
-                    self._track_parallel_state(state)
-                    self._notify_trackers_iteration(state)
-                    yield state
-            _stop_reason = self._parallel_stop_reason(stream, _stop_reason)
-        except (GeneratorExit, asyncio.CancelledError):
-            _stop_reason = "stopped"  # consumer left the async for loop, or cancelled
-            raise
-        except Exception:
-            _stop_reason = "error"
-            raise
-        finally:
-            self._release_children(list(subs.values()))
-            self._notify_trackers_stop(self._iteration_state, _stop_reason)
+    def _collect_child_results(self, learner_id: Any, child: SeqUQLearner) -> None:  # type: ignore[override]
+        super()._collect_child_results(learner_id, child)
+        self.uncertainty_values_per_iteration[f"learner-{learner_id}"] = (
+            child.uncertainty_values_per_iteration
+        )
 
     async def teach(
         self,
@@ -707,7 +646,6 @@ class ParallelUQLearner(SeqUQLearner):
         skip_pre_loop: bool = False,
         learner_configs: dict[str, UQLearnerConfig | None] | None = None,
         stream: Stream | None = None,
-        publish_on: str = "all",
     ) -> list[Any]:
         """Run parallel UQ active learning loop to completion.
 
@@ -723,7 +661,6 @@ class ParallelUQLearner(SeqUQLearner):
             skip_pre_loop: If True, skips the initial simulation and training.
             learner_configs: Configuration for each learner.
             stream: Optional Stream, see :meth:`start`.
-            publish_on: See :meth:`start`.
 
         Returns:
             List of final IterationState from each learner, in learner_names order.
@@ -742,7 +679,6 @@ class ParallelUQLearner(SeqUQLearner):
             skip_pre_loop=skip_pre_loop,
             learner_configs=learner_configs,
             stream=stream,
-            publish_on=publish_on,
         ):
             final_states[state.learner_id] = state
         return [final_states.get(name) for name in learner_names]
